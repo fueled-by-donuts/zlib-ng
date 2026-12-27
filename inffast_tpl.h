@@ -11,6 +11,169 @@
 #include "inflate_p.h"
 #include "functable.h"
 
+/* Fill hold up to 56 bits or more.  Only the low six bits of bits count, see DROP(). */
+#define REFILL() do { \
+        hold |= load_64_bits(in, bits & 63); \
+        in += 7; \
+        in -= ((bits >> 3) & 7); \
+        bits |= 56; \
+    } while (0)
+
+/* Drop n & 63 bits.  The other bits of n end up in bits, above the ones that count. */
+#define DROP(n) do { \
+        hold >>= ((n) & 63); \
+        bits -= (n); \
+    } while (0)
+
+/* Load the entry for the next code, as one value for CODE_BITS() and so on. */
+#define LOOKUP(table, mask) zng_memread_4((table) + (hold & (mask)))
+
+#define TRACE_LITERAL(entry) \
+    Tracevv((stderr, CODE_VAL(entry) >= 0x20 && CODE_VAL(entry) < 0x7f ? \
+            "inflate:         literal '%c'\n" : \
+            "inflate:         literal 0x%02x\n", CODE_VAL(entry)))
+
+/*
+   Decode when there is less input or output left than inflate_fast() needs,
+   without a write past the end of the output.  A call to inflate() for one row
+   of an image has its last 260 bytes done here.
+
+   Stops in front of the first code that is not for a literal or for a match
+   that can be copied whole from one place, and consumes nothing of it, so that
+   inflate() can handle it one step at a time and report errors.
+
+   Entry assumptions:
+
+        state->mode == LEN
+        strm->avail_in >= INFLATE_NEAR_END_MIN_HAVE
+        state->bits < 8
+
+   On return state->mode is still LEN and state->bits < 8.
+ */
+static void inflate_near_end(PREFIX3(stream) *strm, uint32_t start) {
+    struct inflate_state *state = (struct inflate_state *)strm->state;
+    z_const unsigned char *in = strm->next_in;
+    const unsigned char *last = in + (strm->avail_in - INFLATE_NEAR_END_MIN_HAVE);
+    unsigned char *out = strm->next_out;
+    unsigned char *beg = out - (start - strm->avail_out);
+    unsigned char *end = out + strm->avail_out;
+    uint64_t hold = state->hold;
+    unsigned bits = state->bits;
+    code const *lcode = state->lencode;
+    code const *dcode = state->distcode;
+    unsigned lmask = (1U << state->lenbits) - 1;
+    unsigned dmask = (1U << state->distbits) - 1;
+
+    while (in <= last && out < end) {
+        uint64_t hold_start;                    /* hold and bits before the code */
+        unsigned bits_start;
+        uint32_t here;
+        unsigned op, len, dist, avail;
+
+        /* one refill is enough for a length and distance, or three literals */
+        REFILL();
+        here = LOOKUP(lcode, lmask);
+        if (CODE_IS_LITERAL(here)) {
+            TRACE_LITERAL(here);
+            *out++ = (unsigned char)CODE_VAL(here);
+            DROP(CODE_BITS(here));
+            here = LOOKUP(lcode, lmask);
+            if (CODE_IS_LITERAL(here) && out < end) {
+                TRACE_LITERAL(here);
+                *out++ = (unsigned char)CODE_VAL(here);
+                DROP(CODE_BITS(here));
+                here = LOOKUP(lcode, lmask);
+                if (CODE_IS_LITERAL(here) && out < end) {
+                    TRACE_LITERAL(here);
+                    *out++ = (unsigned char)CODE_VAL(here);
+                    DROP(CODE_BITS(here));
+                }
+            }
+            continue;
+        }
+
+        hold_start = hold;
+        bits_start = bits;
+        DROP(CODE_BITS(here));
+        op = CODE_OP(here);
+        if (op < 16) {                          /* 2nd level length code */
+            here = zng_memread_4(lcode + CODE_VAL(here) + BITS(op));
+            DROP(CODE_BITS(here));
+            op = CODE_OP(here);
+            if (op == 0) {                      /* literal */
+                TRACE_LITERAL(here);
+                *out++ = (unsigned char)CODE_VAL(here);
+                continue;
+            }
+        }
+        if (op & 16) {                          /* length base */
+            op &= MAX_BITS;                     /* number of extra bits */
+            len = CODE_VAL(here) + BITS(op);
+            DROP(op);
+            here = LOOKUP(dcode, dmask);
+            DROP(CODE_BITS(here));
+            op = CODE_OP(here);
+            if (op < 16) {                      /* 2nd level distance code */
+                here = zng_memread_4(dcode + CODE_VAL(here) + BITS(op));
+                DROP(CODE_BITS(here));
+                op = CODE_OP(here);
+            }
+            if ((op & 16) && len <= (size_t)(end - out)) { /* distance base */
+                op &= MAX_BITS;                 /* number of extra bits */
+                dist = CODE_VAL(here) + BITS(op);
+                DROP(op);
+#ifdef INFLATE_STRICT
+                if (dist > state->dmax)
+                    goto undo;
+#endif
+                op = (unsigned)(out - beg);     /* max distance in output */
+                if (dist <= op) {
+                    Tracevv((stderr, "inflate:         length %u\n", len));
+                    Tracevv((stderr, "inflate:         distance %u\n", dist));
+                    out = CHUNKMEMSET_SAFE(out, out - dist, len, (unsigned)(end - out));
+                    continue;
+                }
+                op = dist - op;                 /* distance back in window */
+                if (op <= state->whave) {
+                    unsigned pos = state->wnext;
+                    avail = op;
+                    if (op > pos) {             /* wrap around window */
+                        avail = op - pos;
+                        pos = state->wsize;
+                    }
+                    if (len <= avail) {
+                        Tracevv((stderr, "inflate:         length %u\n", len));
+                        Tracevv((stderr, "inflate:         distance %u\n", dist));
+                        memcpy(out, state->window + pos - avail, len);
+                        out += len;
+                        continue;
+                    }
+                }
+            }
+        }
+#ifdef INFLATE_STRICT
+      undo:
+#endif
+        hold = hold_start;
+        bits = bits_start;
+        break;
+    }
+
+    /* return unused bytes */
+    bits &= 63;
+    in -= bits >> 3;
+    bits &= 7;
+    hold &= (UINT64_C(1) << bits) - 1;
+
+    /* update state and return */
+    strm->avail_in -= (uint32_t)(in - strm->next_in);
+    strm->next_in = in;
+    strm->next_out = out;
+    strm->avail_out = (uint32_t)(end - out);
+    state->hold = hold;
+    state->bits = bits;
+}
+
 /*
    Decode literal, length, and distance codes and write out the resulting
    literal and match bytes until either not enough input or output is
@@ -24,6 +187,7 @@
         state->mode == LEN
         strm->avail_in >= INFLATE_FAST_MIN_HAVE
         strm->avail_out >= INFLATE_FAST_MIN_LEFT
+        (with less of either, see inflate_near_end())
         start >= strm->avail_out
         state->bits < 8
 
@@ -54,6 +218,7 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
     /* start: inflate()'s starting value for strm->avail_out */
     struct inflate_state *state;
     z_const unsigned char *in;  /* local strm->next_in */
+    z_const unsigned char *need; /* in, without a refill that wasn't needed */
     const unsigned char *last;  /* have enough input while in < last */
     unsigned char *out;         /* local strm->next_out */
     unsigned char *beg;         /* inflate()'s initial strm->next_out */
@@ -107,13 +272,18 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
     unsigned dmask;             /* mask for first level of distance codes */
     code const *lcode;          /* local strm->lencode */
     code const *dcode;          /* local strm->distcode */
-    const code *here;           /* retrieved table entry */
+    uint32_t here;              /* retrieved table entry */
     unsigned op;                /* code bits, operation, extra bits, or */
                                 /*  window position, window bytes to copy */
     unsigned len;               /* match length, unused bytes */
     unsigned char *from;        /* where to copy match from */
     unsigned dist;              /* match distance */
     unsigned extra_safe;        /* copy chunks safely in all cases */
+
+    if (strm->avail_in < INFLATE_FAST_MIN_HAVE || strm->avail_out < INFLATE_FAST_MIN_LEFT) {
+        inflate_near_end(strm, start);
+        return;
+    }
 
     /* copy state to local variables */
     state = (struct inflate_state *)strm->state;
@@ -139,51 +309,59 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
        window is overwritten then future matches with far distances will fail to copy correctly. */
     extra_safe = (wsize != 0 && out >= window && out + INFLATE_FAST_MIN_LEFT <= window + state->wbufsize);
 
-#define REFILL() do { \
-        hold |= load_64_bits(in, bits); \
-        in += 7; \
-        in -= ((bits >> 3) & 7); \
-        bits |= 56; \
-    } while (0)
-
     /* decode literals and length/distances until end-of-block or not enough
        input data or output space */
+    REFILL();
+    here = LOOKUP(lcode, lmask);
     do {
+        /* here is the entry for the next code, there are always enough bits
+           left at the end of the loop to look it up before the refill */
         REFILL();
-        here = lcode + (hold & lmask);
-        if (here->op == 0) {
-            *out++ = (unsigned char)(here->val);
-            DROPBITS(here->bits);
-            here = lcode + (hold & lmask);
-            if (here->op == 0) {
-                *out++ = (unsigned char)(here->val);
-                DROPBITS(here->bits);
-                here = lcode + (hold & lmask);
+        need = in;
+        if (CODE_IS_LITERAL(here)) {
+            TRACE_LITERAL(here);
+            *out++ = (unsigned char)CODE_VAL(here);
+            DROP(CODE_BITS(here));
+            here = LOOKUP(lcode, lmask);
+            if (CODE_IS_LITERAL(here)) {
+                TRACE_LITERAL(here);
+                *out++ = (unsigned char)CODE_VAL(here);
+                DROP(CODE_BITS(here));
+                here = LOOKUP(lcode, lmask);
+                if (CODE_IS_LITERAL(here)) {
+                    TRACE_LITERAL(here);
+                    *out++ = (unsigned char)CODE_VAL(here);
+                    DROP(CODE_BITS(here));
+                    here = LOOKUP(lcode, lmask);
+                    continue;
+                }
             }
         }
       dolen:
-        DROPBITS(here->bits);
-        op = here->op;
+        DROP(CODE_BITS(here));
+        op = CODE_OP(here);
         if (op == 0) {                          /* literal */
-            Tracevv((stderr, here->val >= 0x20 && here->val < 0x7f ?
-                    "inflate:         literal '%c'\n" :
-                    "inflate:         literal 0x%02x\n", here->val));
-            *out++ = (unsigned char)(here->val);
+            TRACE_LITERAL(here);
+            *out++ = (unsigned char)CODE_VAL(here);
+            here = LOOKUP(lcode, lmask);
         } else if (op & 16) {                     /* length base */
-            len = here->val;
+            len = CODE_VAL(here);
             op &= MAX_BITS;                       /* number of extra bits */
             len += BITS(op);
-            DROPBITS(op);
+            DROP(op);
             Tracevv((stderr, "inflate:         length %u\n", len));
-            here = dcode + (hold & dmask);
-            if (bits < MAX_BITS + MAX_DIST_EXTRA_BITS) {
-                REFILL();
-            }
+            here = LOOKUP(dcode, dmask);
+            /* always refill, that takes no branch, but don't let bits that
+               may not be needed end the loop. inflateBack() does the symbols
+               after it, and only checks their distances with INFLATE_STRICT */
+            op = (bits & 63) < MAX_BITS + MAX_DIST_EXTRA_BITS;
+            REFILL();
+            need = op ? in : need;
           dodist:
-            DROPBITS(here->bits);
-            op = here->op;
+            DROP(CODE_BITS(here));
+            op = CODE_OP(here);
             if (op & 16) {                      /* distance base */
-                dist = here->val;
+                dist = CODE_VAL(here);
                 op &= MAX_BITS;                 /* number of extra bits */
                 dist += BITS(op);
 #ifdef INFLATE_STRICT
@@ -192,7 +370,8 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
                     break;
                 }
 #endif
-                DROPBITS(op);
+                DROP(op);
+                here = LOOKUP(lcode, lmask);    /* before the copy, in case that is slow */
                 Tracevv((stderr, "inflate:         distance %u\n", dist));
                 op = (unsigned)(out - beg);     /* max distance in output */
                 if (dist > op) {                /* see if copy from window */
@@ -224,6 +403,16 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
                         SET_BAD("invalid distance too far back");
                         break;
 #endif
+                    }
+                    if (!extra_safe) {
+                        /* use the bytes before the window wraps around, most of
+                           the time these are all that is needed */
+                        unsigned avail = wnext >= op ? op : op - wnext;
+                        from = window + (wnext >= op ? wnext : wsize) - avail;
+                        if (len <= avail) {
+                            out = CHUNKCOPY(out, from, len);
+                            continue;
+                        }
                     }
                     from = window;
                     if (wnext == 0) {           /* very common case */
@@ -278,14 +467,14 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
                         out = CHUNKMEMSET(out, out - dist, len);
                 }
             } else if ((op & 64) == 0) {          /* 2nd level distance code */
-                here = dcode + here->val + BITS(op);
+                here = zng_memread_4(dcode + CODE_VAL(here) + BITS(op));
                 goto dodist;
             } else {
                 SET_BAD("invalid distance code");
                 break;
             }
         } else if ((op & 64) == 0) {              /* 2nd level length code */
-            here = lcode + here->val + BITS(op);
+            here = zng_memread_4(lcode + CODE_VAL(here) + BITS(op));
             goto dolen;
         } else if (op & 32) {                     /* end-of-block */
             Tracevv((stderr, "inflate:         end of block\n"));
@@ -295,9 +484,10 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
             SET_BAD("invalid literal/length code");
             break;
         }
-    } while (in < last && out < end);
+    } while (need < last && out < end);
 
     /* return unused bytes (on entry, bits < 8, so in won't go too far back) */
+    bits &= 63;
     len = bits >> 3;
     in -= len;
     bits -= len << 3;

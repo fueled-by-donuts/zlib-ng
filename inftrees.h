@@ -6,6 +6,8 @@
  * For conditions of distribution and use, see copyright notice in zlib.h
  */
 
+#include "zendian.h"
+
 /* WARNING: this file should *not* be used by applications. It is
    part of the implementation of the compression library and is
    subject to change. Applications should only use zlib.h.
@@ -25,10 +27,26 @@
    of a literal, the base length or distance, or the offset from
    the current table to the next table.  Each entry is four bytes. */
 typedef struct {
-    unsigned char op;         /* operation, extra bits, table bits */
     unsigned char bits;       /* bits in this part of the code */
+    unsigned char op;         /* operation, extra bits, table bits */
     uint16_t val;             /* offset in table or code value */
 } code;
+
+/* inflate_fast() loads an entry as one 32-bit value and takes it apart with
+   these.  Only the low six bits of CODE_BITS() are meaningful.  They are where
+   a 64-bit shift looks for its count, so that dropping a code from the bit
+   buffer is a single shift by the entry itself. */
+#if BYTE_ORDER == LITTLE_ENDIAN
+#  define CODE_BITS(entry) (entry)
+#  define CODE_OP(entry)   (((entry) >> 8) & 0xff)
+#  define CODE_VAL(entry)  ((entry) >> 16)
+#  define CODE_IS_LITERAL(entry) (((entry) & 0xff00) == 0)
+#else
+#  define CODE_BITS(entry) ((entry) >> 24)
+#  define CODE_OP(entry)   (((entry) >> 16) & 0xff)
+#  define CODE_VAL(entry)  ((entry) & 0xffff)
+#  define CODE_IS_LITERAL(entry) (((entry) & 0xff0000) == 0)
+#endif
 
 /* op values as set by inflate_table():
     00000000 - literal
