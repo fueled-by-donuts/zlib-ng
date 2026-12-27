@@ -934,6 +934,12 @@ int32_t Z_EXPORT PREFIX(inflate)(PREFIX3(stream) *strm, int32_t flush) {
                     state->back = -1;
                 break;
             }
+            /* with less than that it still does most symbols, and leaves the others for below */
+            if (have >= INFLATE_NEAR_END_MIN_HAVE && left != 0 && bits < 8) {
+                RESTORE();
+                FUNCTABLE_CALL(inflate_fast)(strm, out);
+                LOAD();
+            }
             state->back = 0;
 
             /* get a literal, length, or end-of-block code */
