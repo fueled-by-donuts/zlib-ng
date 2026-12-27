@@ -257,6 +257,16 @@ void Z_INTERNAL INFLATE_FAST(PREFIX3(stream) *strm, uint32_t start) {
                         break;
 #endif
                     }
+                    if (!extra_safe) {
+                        /* use the bytes before the window wraps around, most of
+                           the time these are all that is needed */
+                        unsigned avail = wnext >= op ? op : op - wnext;
+                        from = window + (wnext >= op ? wnext : wsize) - avail;
+                        if (len <= avail) {
+                            out = CHUNKCOPY(out, from, len);
+                            continue;
+                        }
+                    }
                     from = window;
                     if (wnext == 0) {           /* very common case */
                         from += wsize - op;
