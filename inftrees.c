@@ -6,6 +6,7 @@
 #include "zbuild.h"
 #include "zutil.h"
 #include "inftrees.h"
+#include "fallback_builtins.h"
 
 const char PREFIX(inflate_copyright)[] = " inflate 1.3.1 Copyright 1995-2024 Mark Adler ";
 /*
@@ -38,10 +39,15 @@ int Z_INTERNAL zng_inflate_table(codetype type, uint16_t *lens, unsigned codes,
     int left;                   /* number of prefix codes available */
     unsigned used;              /* code entries in table used */
     unsigned huff;              /* Huffman code */
+#ifdef HAVE_BUILTIN_CTZ
+    unsigned ncode;             /* Huffman code, not backwards */
+#endif
     unsigned incr;              /* for incrementing code, index */
     unsigned fill;              /* index for replicating entries */
     unsigned low;               /* low bits for current root entry */
     unsigned mask;              /* mask for low root bits */
+    int incomplete;             /* true if a code of one bit is not used */
+    int last;                   /* true after the last code of a length */
     code here;                  /* table entry for duplication */
     code *next;                 /* next available space in table */
     const uint16_t *base;       /* base value table to use */
@@ -128,6 +134,7 @@ int Z_INTERNAL zng_inflate_table(codetype type, uint16_t *lens, unsigned codes,
     }
     if (left > 0 && (type == CODES || max != 1))
         return -1;                      /* incomplete set */
+    incomplete = left > 0;
 
     /* generate offsets into symbol table for each length for sorting */
     offs[1] = 0;
@@ -144,7 +151,9 @@ int Z_INTERNAL zng_inflate_table(codetype type, uint16_t *lens, unsigned codes,
        with length len.  That code is converted to an index by dropping drop
        bits off of the bottom.  For codes where len is less than drop + curr,
        those top drop + curr - len bits are incremented through all values to
-       fill the table with replicated entries.
+       fill the table with replicated entries.  In the root table, an entry is
+       written once, and the part of the table that is filled, 1 << len entries,
+       is copied behind itself whenever len increases.
 
        root is the number of index bits for the root table.  When len exceeds
        root, sub-tables are created pointed to by the root entry with an index
@@ -188,6 +197,9 @@ int Z_INTERNAL zng_inflate_table(codetype type, uint16_t *lens, unsigned codes,
 
     /* initialize state for loop */
     huff = 0;                   /* starting code */
+#ifdef HAVE_BUILTIN_CTZ
+    ncode = 0;                  /* same, first bit in the highest place */
+#endif
     sym = 0;                    /* starting code symbol */
     len = min;                  /* starting code length */
     next = *table;              /* current table to fill in */
@@ -217,32 +229,48 @@ int Z_INTERNAL zng_inflate_table(codetype type, uint16_t *lens, unsigned codes,
             here.val = 0;
         }
 
-        /* replicate for those indices with low len bits equal to huff */
-        incr = 1U << (len - drop);
-        fill = 1U << curr;
-        min = fill;                 /* save offset to next table */
-        do {
-            fill -= incr;
-            next[(huff >> drop) + fill] = here;
-        } while (fill != 0);
+        if (drop == 0) {
+            /* the root table is replicated as a whole when len increases */
+            next[huff] = here;
+        } else {
+            /* replicate for those indices with low len bits equal to huff */
+            incr = 1U << (len - drop);
+            fill = 1U << curr;
+            do {
+                fill -= incr;
+                next[(huff >> drop) + fill] = here;
+            } while (fill != 0);
+        }
 
-        /* backwards increment the len-bit code huff */
+        /* go to next symbol, update count */
+        sym++;
+        last = --(count[len]) == 0;
+        if (last && len == max)
+            break;
+
+        /* backwards increment the len-bit code huff: the ones at its end,
+           which are at the top of it, turn to zeros and the zero in front of
+           these to a one */
+#ifdef HAVE_BUILTIN_CTZ
+        ncode++;
+        huff ^= (1U << len) - (1U << (len - 1 - __builtin_ctz(ncode)));
+#else
         incr = 1U << (len - 1);
         while (huff & incr)
             incr >>= 1;
-        if (incr != 0) {
-            huff &= incr - 1;
-            huff += incr;
-        } else {
-            huff = 0;
-        }
+        huff &= incr - 1;
+        huff += incr;
+#endif
 
-        /* go to next symbol, update count, len */
-        sym++;
-        if (--(count[len]) == 0) {
-            if (len == max)
-                break;
+        /* update len, with zeros added to the code */
+        if (last) {
+            min = len;
             len = lens[work[sym]];
+#ifdef HAVE_BUILTIN_CTZ
+            ncode <<= len - min;
+#endif
+            for (; min < len && min < root; min++)
+                memcpy(*table + (1U << min), *table, sizeof(code) << min);
         }
 
         /* create new sub-table if needed */
@@ -252,7 +280,7 @@ int Z_INTERNAL zng_inflate_table(codetype type, uint16_t *lens, unsigned codes,
                 drop = root;
 
             /* increment past last table */
-            next += min;            /* here min is 1 << curr */
+            next += 1U << curr;
 
             /* determine length of next table */
             curr = len - drop;
@@ -281,11 +309,11 @@ int Z_INTERNAL zng_inflate_table(codetype type, uint16_t *lens, unsigned codes,
     /* fill in remaining table entry if code is incomplete (guaranteed to have
        at most one remaining entry, since if the code is incomplete, the
        maximum code length that was allowed to get this far is one bit) */
-    if (UNLIKELY(huff != 0)) {
+    if (UNLIKELY(incomplete)) {
         here.op = (unsigned char)64;            /* invalid code marker */
-        here.bits = (unsigned char)(len - drop);
+        here.bits = (unsigned char)1;
         here.val = (uint16_t)0;
-        next[huff] = here;
+        next[1] = here;
     }
 
     /* set return parameters */
